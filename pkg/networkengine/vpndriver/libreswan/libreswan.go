@@ -17,14 +17,11 @@
 package libreswan
 
 import (
-	"bufio"
 	"bytes"
 	"fmt"
 	"os"
 	"os/exec"
-	"regexp"
 	"strconv"
-	"strings"
 	"syscall"
 	"time"
 
@@ -47,9 +44,6 @@ const (
 
 	// DriverName specifies name of libreswan VPN backend driver.
 	DriverName = "libreswan"
-
-	IKESAESTABLISHED   = "STATE_V2_ESTABLISHED_IKE_SA"
-	ChILDSAESTABLISHED = "STATE_V2_ESTABLISHED_CHILD_SA"
 )
 
 var _ vpndriver.Driver = (*libreswan)(nil)
@@ -135,7 +129,7 @@ func (l *libreswan) Apply(network *types.Network, routeDriverMTUFn func(*types.N
 
 	l.centralGw = findCentralGw(network)
 	if err := l.ensureConnections(network); err != nil {
-		return fmt.Errorf("error ensure VPN tunnels: %s", err.Error())
+		return fmt.Errorf("error ensure VPN tunnels: %w", err)
 	}
 
 	return nil
@@ -197,12 +191,16 @@ func (l *libreswan) getEndpointResolver(network *types.Network) func(centralGw, 
 }
 
 func (l *libreswan) ensureConnections(network *types.Network) error {
+	connections, err := readConnections(ipsecCmd)
+	if err != nil {
+		return err
+	}
+	l.connections = connections
 	defer func() {
 		// wait connection is established
 		time.Sleep(5 * time.Second)
 	}()
 
-	l.connections = currentConnections()
 	if err := l.deleteUnavailableConn(); err != nil {
 		return fmt.Errorf("delete unavailabel connections error %s", err.Error())
 	}
@@ -226,57 +224,6 @@ func (l *libreswan) ensureConnections(network *types.Network) error {
 	}
 
 	return nil
-}
-
-func currentConnections() map[string]bool {
-	connections := make(map[string]bool)
-	reg := regexp.MustCompile(`"([^"]+)"`)
-	out, err := ipsecCmd("auto", "--status")
-	if err != nil {
-		return connections
-	}
-	foundConnectionList := false
-	scanner := bufio.NewScanner(out)
-	for scanner.Scan() {
-		line := scanner.Text()
-		if strings.Contains(line, "Connection list") {
-			foundConnectionList = true
-			continue
-		}
-		if foundConnectionList {
-			matches := reg.FindAllStringSubmatch(line, -1)
-			for _, match := range matches {
-				if len(match) > 1 {
-					connections[match[1]] = false
-				}
-			}
-		}
-	}
-	for k := range connections {
-		out, err = ipsecCmd("whack", "--showstates")
-		if err != nil {
-			continue
-		}
-		foundIKESAEstablished := false
-		foundChildSAEstablished := false
-		scanner = bufio.NewScanner(out)
-		for scanner.Scan() {
-			line := scanner.Text()
-			if !strings.Contains(line, k) {
-				continue
-			}
-			if strings.Contains(line, IKESAESTABLISHED) {
-				foundIKESAEstablished = true
-			}
-			if strings.Contains(line, ChILDSAESTABLISHED) {
-				foundChildSAEstablished = true
-			}
-		}
-		if foundIKESAEstablished && foundChildSAEstablished {
-			connections[k] = true
-		}
-	}
-	return connections
 }
 
 func (l *libreswan) deleteUnavailableConn() error {
@@ -523,10 +470,13 @@ func whackCmdFn(args ...string) error {
 
 func ipsecCmdFn(args ...string) (*bytes.Buffer, error) {
 	var err error
-	var output bytes.Buffer
+	var output, stderr bytes.Buffer
 	for i := 0; i < 5; i++ {
+		output.Reset()
+		stderr.Reset()
 		cmd := exec.Command("ipsec", args...)
 		cmd.Stdout = &output
+		cmd.Stderr = &stderr
 		err = cmd.Run()
 		if err == nil {
 			break
@@ -534,7 +484,7 @@ func ipsecCmdFn(args ...string) (*bytes.Buffer, error) {
 		time.Sleep(1 * time.Second)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("error ipsec with %v, error %s", args, err.Error())
+		return nil, fmt.Errorf("error ipsec with %v: %w, stdout: %s, stderr: %s", args, err, output.String(), stderr.String())
 	}
 	return &output, nil
 }
@@ -549,14 +499,17 @@ func connectionName(localID, remoteID, leftSubnet, rightSubnet string) string {
 
 func (l *libreswan) Cleanup() error {
 	errList := errorlist.List{}
-	connections := currentConnections()
+	connections, err := readConfiguredConnections(ipsecCmd)
+	if err != nil {
+		errList = errList.Append(err)
+	}
 	for name := range connections {
 		if err := l.whackDelConnection(name); err != nil {
 			errList = errList.Append(err)
 			klog.ErrorS(err, "fail to delete connection", "connectionName", name)
 		}
 	}
-	err := netlinkutil.XfrmPolicyFlush()
+	err = netlinkutil.XfrmPolicyFlush()
 	errList = errList.Append(err)
 	err = netlinkutil.XfrmStateFlush()
 	errList = errList.Append(err)

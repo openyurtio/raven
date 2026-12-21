@@ -17,6 +17,7 @@
 package libreswan
 
 import (
+	"bytes"
 	"errors"
 	"strings"
 	"testing"
@@ -65,6 +66,12 @@ func (w *whackMock) whackCmd(args ...string) error {
 }
 
 func TestLibreswan_Apply(t *testing.T) {
+	originalIPsecCmd := ipsecCmd
+	t.Cleanup(func() { ipsecCmd = originalIPsecCmd })
+	ipsecCmd = func(...string) (*bytes.Buffer, error) {
+		return bytes.NewBufferString("Connection list:"), nil
+	}
+
 	localGwIP := "192.168.0.1"
 	remoteGw1IP := "192.168.0.2"
 	remoteGw2IP := "192.168.0.3"
@@ -384,6 +391,33 @@ func TestLibreswan_Apply(t *testing.T) {
 			}
 			a.Equal(v.expectedConnName, connName)
 			a.Equal(v.shouldCleanup, cleanup)
+		})
+	}
+}
+
+func TestLibreswanEnsureConnectionsStatusFailure(t *testing.T) {
+	originalIPsecCmd, originalWhackCmd := ipsecCmd, whackCmd
+	t.Cleanup(func() { ipsecCmd, whackCmd = originalIPsecCmd, originalWhackCmd })
+	failure := errors.New("status unavailable")
+	for _, failedCommand := range []string{"auto --status", "whack --showstates"} {
+		t.Run(failedCommand, func(t *testing.T) {
+			whackCmd = func(...string) error {
+				t.Fatal("must not change tunnels when status is unavailable")
+				return nil
+			}
+			ipsecCmd = func(args ...string) (*bytes.Buffer, error) {
+				if strings.Join(args, " ") == failedCommand {
+					return nil, failure
+				}
+				return bytes.NewBufferString("Connection list:\n000 \"existing\": configured\n"), nil
+			}
+			l := &libreswan{connections: map[string]bool{"existing": true}}
+			if err := l.ensureConnections(nil); !errors.Is(err, failure) {
+				t.Fatalf("expected status failure, got %v", err)
+			}
+			if len(l.connections) != 1 || !l.connections["existing"] {
+				t.Fatalf("existing tunnel state was lost: %v", l.connections)
+			}
 		})
 	}
 }
