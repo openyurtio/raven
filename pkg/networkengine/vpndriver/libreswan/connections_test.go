@@ -108,3 +108,24 @@ func TestReadConnectionsIncompleteStateSnapshot(t *testing.T) {
 		t.Fatalf("expected incomplete state snapshot to fail, got %v, %v", connections, err)
 	}
 }
+
+func TestReadConnectionsOverlappingNames(t *testing.T) {
+	connections, err := readConnections(func(args ...string) (*bytes.Buffer, error) {
+		switch strings.Join(args, " ") {
+		case "auto --status":
+			return bytes.NewBufferString("Connection list:\n000 \"edge-1\": configured\n000 \"edge-10\": configured\n"), nil
+		case "whack --showstates":
+			return bytes.NewBufferString(fmt.Sprintf(`000 State list:
+000 #1: "edge-10" %s
+000 #2: "edge-10" %s
+000 #3: "unknown" %s
+000 #4: "edge-1
+`, IKESAESTABLISHED, ChILDSAESTABLISHED, IKESAESTABLISHED)), nil
+		default:
+			return nil, fmt.Errorf("unexpected command: %v", args)
+		}
+	})
+	if err != nil || len(connections) != 2 || connections["edge-1"] || !connections["edge-10"] {
+		t.Fatalf("expected only edge-10 to be established, got %v, err=%v", connections, err)
+	}
+}

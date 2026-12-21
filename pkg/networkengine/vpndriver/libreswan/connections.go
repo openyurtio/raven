@@ -77,16 +77,24 @@ func readConnections(run func(...string) (*bytes.Buffer, error)) (map[string]boo
 	scanner := bufio.NewScanner(out)
 	for scanner.Scan() {
 		line := scanner.Text()
-		for name := range connections {
-			if !strings.Contains(line, name) {
-				continue
-			}
-			if strings.Contains(line, IKESAESTABLISHED) {
-				ikeEstablished[name] = true
-			}
-			if strings.Contains(line, ChILDSAESTABLISHED) {
-				childEstablished[name] = true
-			}
+		// Pluto quotes the connection name. Match it exactly so that a
+		// state for "edge-10" cannot mark "edge-1" as established.
+		_, quoted, ok := strings.Cut(line, `"`)
+		if !ok {
+			continue
+		}
+		name, state, ok := strings.Cut(quoted, `"`)
+		if !ok {
+			continue
+		}
+		if _, configured := connections[name]; !configured {
+			continue
+		}
+		if strings.Contains(state, IKESAESTABLISHED) {
+			ikeEstablished[name] = true
+		}
+		if strings.Contains(state, ChILDSAESTABLISHED) {
+			childEstablished[name] = true
 		}
 	}
 	if err := scanner.Err(); err != nil {
