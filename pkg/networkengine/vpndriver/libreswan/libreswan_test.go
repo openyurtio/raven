@@ -17,7 +17,13 @@
 package libreswan
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
+	"maps"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -65,6 +71,12 @@ func (w *whackMock) whackCmd(args ...string) error {
 }
 
 func TestLibreswan_Apply(t *testing.T) {
+	originalIPsecCmd := ipsecCmd
+	t.Cleanup(func() { ipsecCmd = originalIPsecCmd })
+	ipsecCmd = func(...string) (*bytes.Buffer, error) {
+		return bytes.NewBufferString("Connection list:"), nil
+	}
+
 	localGwIP := "192.168.0.1"
 	remoteGw1IP := "192.168.0.2"
 	remoteGw2IP := "192.168.0.3"
@@ -385,5 +397,88 @@ func TestLibreswan_Apply(t *testing.T) {
 			a.Equal(v.expectedConnName, connName)
 			a.Equal(v.shouldCleanup, cleanup)
 		})
+	}
+}
+
+func TestLibreswanApplyStatusFailure(t *testing.T) {
+	network := &types.Network{
+		LocalEndpoint:   &types.Endpoint{NodeName: "cloud"},
+		RemoteEndpoints: make(map[types.GatewayName]*types.Endpoint),
+	}
+	existing := make(map[string]bool)
+	var status strings.Builder
+	status.WriteString("Connection list:\n")
+	for i := 0; i < 40; i++ {
+		name := fmt.Sprintf("edge-%d", i)
+		gateway := types.GatewayName(name)
+		network.RemoteEndpoints[gateway] = &types.Endpoint{
+			GatewayName: gateway,
+			NodeName:    types.NodeName(name),
+			UnderNAT:    true,
+		}
+		existing[name] = true
+		fmt.Fprintf(&status, "000 %q: configured\n", name)
+	}
+
+	originalIPsecCmd, originalWhackCmd := ipsecCmd, whackCmd
+	t.Cleanup(func() { ipsecCmd, whackCmd = originalIPsecCmd, originalWhackCmd })
+	failure := errors.New("status unavailable")
+	for _, failedCommand := range []string{"auto --status", "whack --showstates"} {
+		t.Run(failedCommand, func(t *testing.T) {
+			whackCmd = func(...string) error {
+				t.Fatal("must not change tunnels when status is unavailable")
+				return nil
+			}
+			ipsecCmd = func(args ...string) (*bytes.Buffer, error) {
+				if strings.Join(args, " ") == failedCommand {
+					return nil, failure
+				}
+				return bytes.NewBufferString(status.String()), nil
+			}
+			l := &libreswan{nodeName: "cloud", connections: maps.Clone(existing)}
+			if err := l.Apply(network, nil); !errors.Is(err, failure) {
+				t.Fatalf("expected status failure, got %v", err)
+			}
+			if !maps.Equal(l.connections, existing) {
+				t.Fatalf("existing tunnel state was lost: %v", l.connections)
+			}
+		})
+	}
+}
+
+func TestIPsecCmdRetries(t *testing.T) {
+	dir := t.TempDir()
+	// Use a local executable so the test exercises stdout, stderr and the
+	// process exit status without contacting a running Pluto daemon.
+	const script = `#!/bin/sh
+if [ ! -f "$0.started" ]; then
+    : > "$0.started"
+    echo "stale output"
+    echo "stale error" >&2
+    exit 33
+fi
+echo "$*"
+if [ "$1" = "whack" ]; then
+    echo "Pluto is not running" >&2
+    exit 33
+fi
+`
+	if err := os.WriteFile(filepath.Join(dir, "ipsec"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+
+	out, err := ipsecCmdFn("auto", "--status")
+	if err != nil || out == nil || out.String() != "auto --status\n" {
+		t.Fatalf("expected only the successful attempt's output, got %v, %v", out, err)
+	}
+
+	out, err = ipsecCmdFn("whack", "--showstates")
+	var exitErr *exec.ExitError
+	if out != nil || !errors.As(err, &exitErr) || exitErr.ExitCode() != 33 {
+		t.Fatalf("expected exit status 33 and no snapshot, got %v, %v", out, err)
+	}
+	if !strings.HasSuffix(err.Error(), "stdout: whack --showstates\n, stderr: Pluto is not running\n") {
+		t.Errorf("expected only the final attempt's diagnostics, got %v", err)
 	}
 }
