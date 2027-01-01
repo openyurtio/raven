@@ -131,7 +131,7 @@ $ kubectl get gateways
 
 NAME      ACTIVEENDPOINT
 gw-hhht   hhht-node1
-gw-master master
+gw-cloud  master
 gw-wlcb   wlcb-node1
 ```
 
@@ -237,6 +237,7 @@ spec:
   endpoints:
     - nodeName: master
       underNAT: false
+EOF
 ```
 
 ## Common Issues
