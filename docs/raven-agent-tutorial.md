@@ -212,7 +212,7 @@ NOTE: Make sure there are no node IP conflicts in the cluster.
 
 By default, raven uses IPSec as VPN backend, we also provide [WireGuard](https://www.wireguard.com/) as an alternative. You can switch to WireGuard backend by the following steps:
 
-- Raven requires the WireGuard kernel module to be loaded on gateway nodes in the cluster. Starting at Linux 5.6, the kernel includes WireGuard in-tree; Linux distributions with older kernels will need to install WireGuard. For most Linux distributions, this can be done using the system package manager. For more information, see [Install WireGuard](https://www.wireguard.com/install/).
+- Raven uses kernel WireGuard when available (included in Linux 5.6 and later). If the kernel does not support WireGuard, Raven automatically falls back to the bundled `wireguard-go` userspace implementation. In this case, gateway nodes must have access to `/dev/net/tun` and a writable `/var/run/wireguard` directory.
 - The gateway nodes will require an open UDP port in order to communicate. By default, we use UDP port 4500.
 - Run the following commands:
 
